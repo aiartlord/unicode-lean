@@ -9,7 +9,7 @@
     2. No C0 control byte except HT (U+0009) and LF (U+000A), and
        no DEL (U+007F). CR (U+000D) is rejected; callers ingesting
        Windows-origin content normalise CRLF upstream.
-    3. No forbidden codepoint. Two tiers:
+    3. No forbidden codepoint. Four tiers, checked in this order:
          * Narrow CVE-flagged blocklist — bidi overrides
            (U+202A..U+202E), bidi isolates (U+2066..U+2069),
            zero-widths (U+200B..U+200F), BOM (U+FEFF), tag
@@ -18,6 +18,14 @@
            (U+FFA0, U+3164), soft hyphen (U+00AD), interlinear
            annotation controls (U+FFF9..U+FFFB), Mongolian vowel
            separator (U+180E).
+         * C1 controls (U+0080..U+009F), the 32 `Cc` rows of UCD 17.0
+           `UnicodeData.txt` above U+007F. A C1 control is two bytes in
+           UTF-8, neither of them a C0 or DEL byte, so step 2 cannot
+           see it; U+009B is CONTROL SEQUENCE INTRODUCER. With step 2,
+           every `Cc` codepoint except HT and LF is refused.
+         * Noncharacters, the 66 codepoints of
+           `Unicode.Codec.Noncharacters.isNoncharacter`, which Unicode
+           17.0 §23.7 reserves permanently for internal use.
          * Default_Ignorable_Code_Point residual — every codepoint
            flagged `Default_Ignorable_Code_Point` by UCD 17.0 that
            is not already covered by the narrow tier.
@@ -37,6 +45,7 @@
   refinement type, and the constructor.
 -/
 
+import Unicode.Codec.Noncharacters
 import Unicode.Codec.Strict
 import Unicode.Codec.Utf8
 import Unicode.Generated.DerivedCoreProperties
@@ -45,6 +54,7 @@ import Unicode.Normalization.LowCodepointNfc
 
 namespace Unicode.Codec.Printable
 
+open Unicode.Codec.Noncharacters (isNoncharacter)
 open Unicode.Codec.Strict (ForbiddenCategory)
 open Unicode.Codec.Utf8 (firstInvalidUtf8Offset foldCodepointsWithOffset)
 open Unicode.Generated
@@ -117,12 +127,17 @@ theorem firstForbiddenControl_none (bs : List UInt8)
 -- above pulls it into the local namespace.
 
 /-- Outcome of classifying a codepoint against the printable-text
-    rejection rules. Two tiers: `narrow` for the curated CVE-flagged
-    list (carries the specific category), `defaultIgnorable` for the
-    UCD 17.0 `Default_Ignorable_Code_Point` residual. -/
+    rejection rules. Four tiers: `narrow` for the curated CVE-flagged
+    list (carries the specific category), `c1Control` for the C1
+    control block U+0080..U+009F (`Cc` in UCD 17.0), `noncharacter`
+    for the 66 noncharacters (Unicode 17.0 §23.7), and
+    `defaultIgnorable` for the UCD 17.0 `Default_Ignorable_Code_Point`
+    residual. -/
 inductive ForbiddenClassification where
   | narrow (category : ForbiddenCategory)
   | defaultIgnorable
+  | c1Control
+  | noncharacter
   deriving Repr, DecidableEq, Inhabited
 
 /-- `Default_Ignorable_Code_Point` membership per UCD 17.0. The
@@ -135,11 +150,16 @@ def isDefaultIgnorableCodepoint (cp : Nat) : Bool :=
 
 /-- Classify a codepoint against the printable-text rejection rules.
     Returns `some (.narrow cat)` for a CVE-flagged class,
+    `some .c1Control` for a C1 control U+0080..U+009F,
+    `some .noncharacter` for a noncharacter (Unicode 17.0 §23.7),
     `some .defaultIgnorable` for a DICP residual, `none` otherwise.
 
     Order is load-bearing: the narrow categories are checked first
-    so the most specific category wins; DICP catches everything else
-    flagged `Default_Ignorable_Code_Point`. -/
+    so the most specific category wins; the C1 block and the
+    noncharacters come next, and `classify_c1Control` and
+    `classify_noncharacter` show that no narrow arm takes one of
+    them; DICP catches everything else flagged
+    `Default_Ignorable_Code_Point`. -/
 def classifyCodepointIfForbidden (cp : Nat) : Option ForbiddenClassification :=
   if 0x202A ≤ cp ∧ cp ≤ 0x202E then some (.narrow .bidiOverride)
   else if 0x2066 ≤ cp ∧ cp ≤ 0x2069 then some (.narrow .bidiIsolate)
@@ -152,6 +172,8 @@ def classifyCodepointIfForbidden (cp : Nat) : Option ForbiddenClassification :=
   else if cp = 0x00AD then some (.narrow .softHyphen)
   else if 0xFFF9 ≤ cp ∧ cp ≤ 0xFFFB then some (.narrow .interlinearAnnotation)
   else if cp = 0x180E then some (.narrow .mongolianVowelSeparator)
+  else if 0x80 ≤ cp ∧ cp ≤ 0x9F then some .c1Control
+  else if isNoncharacter cp then some .noncharacter
   else if isDefaultIgnorableCodepoint cp then some .defaultIgnorable
   else none
 
@@ -196,6 +218,114 @@ theorem classify_hello_letter_none :
 theorem classify_digit_none :
     classifyCodepointIfForbidden 0x30 = none := by decide
 
+/-- Every C1 control U+0080..U+009F classifies as `c1Control`: no narrow
+    arm takes a codepoint of the block. -/
+theorem classify_c1Control (cp : Nat) (hLo : 0x80 ≤ cp) (hHi : cp ≤ 0x9F) :
+    classifyCodepointIfForbidden cp = some .c1Control := by
+  unfold classifyCodepointIfForbidden
+  rw [ite_eq_right (show ¬ (0x202A ≤ cp ∧ cp ≤ 0x202E) by omega),
+      ite_eq_right (show ¬ (0x2066 ≤ cp ∧ cp ≤ 0x2069) by omega),
+      ite_eq_right (show ¬ (0x200B ≤ cp ∧ cp ≤ 0x200F) by omega),
+      ite_eq_right (show ¬ cp = 0xFEFF by omega),
+      ite_eq_right (show ¬ (0xE0000 ≤ cp ∧ cp ≤ 0xE007F) by omega),
+      ite_eq_right
+        (show ¬ ((0xFE00 ≤ cp ∧ cp ≤ 0xFE0F) ∨ (0xE0100 ≤ cp ∧ cp ≤ 0xE01EF)) by omega),
+      ite_eq_right (show ¬ (cp = 0xFFA0 ∨ cp = 0x3164) by omega),
+      ite_eq_right (show ¬ cp = 0x00AD by omega),
+      ite_eq_right (show ¬ (0xFFF9 ≤ cp ∧ cp ≤ 0xFFFB) by omega),
+      ite_eq_right (show ¬ cp = 0x180E by omega),
+      ite_eq_left (show 0x80 ≤ cp ∧ cp ≤ 0x9F from ⟨hLo, hHi⟩)]
+
+/-- A noncharacter lies in U+FDD0..U+FDEF or is the last or next-to-last
+    codepoint of one of the 17 planes. The mask `cp &&& 0xFFFF` of
+    `isNoncharacter` is the remainder of `cp` by $2^{16}$. -/
+theorem noncharacter_cases (cp : Nat) (h : isNoncharacter cp = true) :
+    (0xFDD0 ≤ cp ∧ cp ≤ 0xFDEF) ∨
+      (cp ≤ 0x10FFFF ∧ (cp % 0x10000 = 0xFFFE ∨ cp % 0x10000 = 0xFFFF)) := by
+  have hMask : cp &&& 0xFFFF = cp % 0x10000 := Nat.and_two_pow_sub_one_eq_mod cp 16
+  unfold isNoncharacter at h
+  simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, hMask] at h
+  omega
+
+/-- Every noncharacter classifies as `noncharacter`: no narrow arm and
+    no C1 arm takes one. -/
+theorem classify_noncharacter (cp : Nat) (h : isNoncharacter cp = true) :
+    classifyCodepointIfForbidden cp = some .noncharacter := by
+  have hCases := noncharacter_cases cp h
+  unfold classifyCodepointIfForbidden
+  rw [ite_eq_right (show ¬ (0x202A ≤ cp ∧ cp ≤ 0x202E) by omega),
+      ite_eq_right (show ¬ (0x2066 ≤ cp ∧ cp ≤ 0x2069) by omega),
+      ite_eq_right (show ¬ (0x200B ≤ cp ∧ cp ≤ 0x200F) by omega),
+      ite_eq_right (show ¬ cp = 0xFEFF by omega),
+      ite_eq_right (show ¬ (0xE0000 ≤ cp ∧ cp ≤ 0xE007F) by omega),
+      ite_eq_right
+        (show ¬ ((0xFE00 ≤ cp ∧ cp ≤ 0xFE0F) ∨ (0xE0100 ≤ cp ∧ cp ≤ 0xE01EF)) by omega),
+      ite_eq_right (show ¬ (cp = 0xFFA0 ∨ cp = 0x3164) by omega),
+      ite_eq_right (show ¬ cp = 0x00AD by omega),
+      ite_eq_right (show ¬ (0xFFF9 ≤ cp ∧ cp ≤ 0xFFFB) by omega),
+      ite_eq_right (show ¬ cp = 0x180E by omega),
+      ite_eq_right (show ¬ (0x80 ≤ cp ∧ cp ≤ 0x9F) by omega),
+      ite_eq_left h]
+
+/-- Every C1 control is a forbidden codepoint. -/
+theorem isForbiddenCodepoint_c1Control (cp : Nat) (hLo : 0x80 ≤ cp) (hHi : cp ≤ 0x9F) :
+    isForbiddenCodepoint cp = true := by
+  unfold isForbiddenCodepoint
+  rw [classify_c1Control cp hLo hHi]
+  rfl
+
+/-- Every noncharacter is a forbidden codepoint. -/
+theorem isForbiddenCodepoint_noncharacter (cp : Nat) (h : isNoncharacter cp = true) :
+    isForbiddenCodepoint cp = true := by
+  unfold isForbiddenCodepoint
+  rw [classify_noncharacter cp h]
+  rfl
+
+/-- CONTROL SEQUENCE INTRODUCER U+009B, the C1 escape a terminal acts on. -/
+theorem classify_U009B :
+    classifyCodepointIfForbidden 0x9B = some .c1Control := by decide
+/-- U+0080, the first codepoint of the C1 block, is a C1 control. -/
+theorem classify_U0080 :
+    classifyCodepointIfForbidden 0x80 = some .c1Control := by decide
+/-- U+009F APPLICATION PROGRAM COMMAND, the last codepoint of the C1
+    block, is a C1 control. -/
+theorem classify_U009F :
+    classifyCodepointIfForbidden 0x9F = some .c1Control := by decide
+
+/-- DEL U+007F, one below the C1 block, is refused by the control-byte
+    stage and carries no codepoint classification. -/
+theorem classify_U007F_none :
+    classifyCodepointIfForbidden 0x7F = none := by decide
+
+/-- NO-BREAK SPACE U+00A0, one above the C1 block, is not forbidden. -/
+theorem classify_U00A0_none :
+    classifyCodepointIfForbidden 0xA0 = none := by decide
+
+/-- U+FDD0, the first codepoint of the BMP noncharacter block, is a
+    noncharacter. -/
+theorem classify_UFDD0 :
+    classifyCodepointIfForbidden 0xFDD0 = some .noncharacter := by decide
+/-- U+FDEF, the last codepoint of the BMP noncharacter block, is a
+    noncharacter. -/
+theorem classify_UFDEF :
+    classifyCodepointIfForbidden 0xFDEF = some .noncharacter := by decide
+/-- U+FFFE, the next-to-last codepoint of the BMP, is a noncharacter. -/
+theorem classify_UFFFE :
+    classifyCodepointIfForbidden 0xFFFE = some .noncharacter := by decide
+/-- U+FFFF, the last codepoint of the BMP, is a noncharacter. -/
+theorem classify_UFFFF :
+    classifyCodepointIfForbidden 0xFFFF = some .noncharacter := by decide
+/-- U+10FFFF, the last codepoint of plane 16, is a noncharacter. -/
+theorem classify_U10FFFF :
+    classifyCodepointIfForbidden 0x10FFFF = some .noncharacter := by decide
+
+/-- U+FDCF, one below the BMP noncharacter block, is not forbidden. -/
+theorem classify_UFDCF_none :
+    classifyCodepointIfForbidden 0xFDCF = none := by decide
+/-- U+FDF0, one above the BMP noncharacter block, is not forbidden. -/
+theorem classify_UFDF0_none :
+    classifyCodepointIfForbidden 0xFDF0 = none := by decide
+
 -- ═══════════════════════════════════════════════════════════════════════════════
 -- §4 CLASSIFIED-FORBIDDEN WALKER
 -- Returns offset + codepoint + classification together so a strict
@@ -236,6 +366,18 @@ theorem firstForbidden_cgj :
 theorem firstForbidden_word_joiner :
     firstForbiddenCodepointClassified ([0xE2, 0x81, 0xA0])
       = some (0, 0x2060, .defaultIgnorable) := by decide
+
+/-- The UTF-8 bytes `C2 9B` of U+009B are found at the offset of their
+    first byte, after an ASCII letter. -/
+theorem firstForbidden_csi :
+    firstForbiddenCodepointClassified ([0x61, 0xC2, 0x9B])
+      = some (1, 0x9B, .c1Control) := by decide
+
+/-- The UTF-8 bytes `EF BF BE` of U+FFFE are found as a noncharacter at
+    offset 0. -/
+theorem firstForbidden_UFFFE :
+    firstForbiddenCodepointClassified ([0xEF, 0xBF, 0xBE])
+      = some (0, 0xFFFE, .noncharacter) := by decide
 
 -- ═══════════════════════════════════════════════════════════════════════════════
 -- §5 AGGREGATE PRINTABLE PREDICATE
@@ -508,6 +650,56 @@ theorem dicp_cgj_not_printable :
     isPrintableUtf8Bytes ([0xCD, 0x8F]) = false := by
   unfold isPrintableUtf8Bytes
   rw [firstForbiddenControl_none ([0xCD, 0x8F]) (by decide)]
+  simp only [Option.isNone_none]
+  decide
+
+/-- U+009B CONTROL SEQUENCE INTRODUCER, `C2 9B`, is valid UTF-8 whose
+    bytes pass the control-byte stage; the codepoint stage refuses it. -/
+theorem c1_csi_not_printable :
+    isPrintableUtf8Bytes ([0xC2, 0x9B]) = false := by
+  unfold isPrintableUtf8Bytes
+  rw [firstForbiddenControl_none ([0xC2, 0x9B]) (by decide)]
+  simp only [Option.isNone_none]
+  decide
+
+/-- U+0080, `C2 80`, the first C1 control, is refused. -/
+theorem c1_U0080_not_printable :
+    isPrintableUtf8Bytes ([0xC2, 0x80]) = false := by
+  unfold isPrintableUtf8Bytes
+  rw [firstForbiddenControl_none ([0xC2, 0x80]) (by decide)]
+  simp only [Option.isNone_none]
+  decide
+
+/-- U+009F, `C2 9F`, the last C1 control, is refused. -/
+theorem c1_U009F_not_printable :
+    isPrintableUtf8Bytes ([0xC2, 0x9F]) = false := by
+  unfold isPrintableUtf8Bytes
+  rw [firstForbiddenControl_none ([0xC2, 0x9F]) (by decide)]
+  simp only [Option.isNone_none]
+  decide
+
+/-- U+FDD0, `EF B7 90`, the first noncharacter of the BMP block, is
+    refused. -/
+theorem noncharacter_UFDD0_not_printable :
+    isPrintableUtf8Bytes ([0xEF, 0xB7, 0x90]) = false := by
+  unfold isPrintableUtf8Bytes
+  rw [firstForbiddenControl_none ([0xEF, 0xB7, 0x90]) (by decide)]
+  simp only [Option.isNone_none]
+  decide
+
+/-- U+FFFE, `EF BF BE`, the byte-swapped BOM, is refused. -/
+theorem noncharacter_UFFFE_not_printable :
+    isPrintableUtf8Bytes ([0xEF, 0xBF, 0xBE]) = false := by
+  unfold isPrintableUtf8Bytes
+  rw [firstForbiddenControl_none ([0xEF, 0xBF, 0xBE]) (by decide)]
+  simp only [Option.isNone_none]
+  decide
+
+/-- U+10FFFF, `F4 8F BF BF`, the last codepoint, is refused. -/
+theorem noncharacter_U10FFFF_not_printable :
+    isPrintableUtf8Bytes ([0xF4, 0x8F, 0xBF, 0xBF]) = false := by
+  unfold isPrintableUtf8Bytes
+  rw [firstForbiddenControl_none ([0xF4, 0x8F, 0xBF, 0xBF]) (by decide)]
   simp only [Option.isNone_none]
   decide
 
