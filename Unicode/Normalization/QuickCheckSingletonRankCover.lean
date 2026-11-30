@@ -61,10 +61,8 @@ private theorem decide_eq_beq (a b : Nat) : decide (a = b) = Nat.beq a b := by
 
 private theorem rows_any_decide_eq_beq (cp : Nat) :
     rows.any (fun entry => decide (entry.codepoint = cp))
-      = rows.any (fun entry => Nat.beq entry.codepoint cp) := by
-  congr 1
-  funext entry
-  exact decide_eq_beq entry.codepoint cp
+      = rows.any (fun entry => Nat.beq entry.codepoint cp) :=
+  congrArg rows.any (funext fun entry => decide_eq_beq entry.codepoint cp)
 
 theorem cover_eq_fast : cover = coverFast := by
   funext row
